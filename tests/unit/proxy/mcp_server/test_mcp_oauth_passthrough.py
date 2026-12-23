@@ -10,9 +10,9 @@ Covers:
 import asyncio
 import gzip
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from itertools import count
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -1395,3 +1395,186 @@ async def test_delegate_dashboard_retries_default_metadata_at_first_cooldown(
             assert recovered.effective_token_url == origin + "/token"
             assert not recovered.needs_registration_discovery
             assert requests == ["/metadata", "/metadata", "/.well-known/oauth-authorization-server"]
+
+
+UPSTREAM_MCP_URL: Final = "https://upstream.example.com/mcp"
+UPSTREAM_CHALLENGE: Final = (
+    'Bearer resource_metadata="https://upstream.example.com/.well-known/oauth-protected-resource"'
+)
+
+
+async def _initialize_true_passthrough_server(
+    headers: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    server_fields: Mapping[str, object] = MappingProxyType({}),
+    path: str = "/listed_header/mcp",
+) -> httpx.Response:
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy.mcp_server import server as mcp_gateway
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    upstream: Final = MCPServer(
+        server_id="listed-header",
+        name="listed_header",
+        server_name="listed_header",
+        alias="listed_header",
+        url=UPSTREAM_MCP_URL,
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.true_passthrough,
+        allow_all_keys=True,
+        extra_headers=["X-API-KEY"],
+        instructions="configured, so initialize needs no upstream session",
+    ).model_copy(update=dict(server_fields))
+    monkeypatch.setitem(global_mcp_server_manager.registry, upstream.server_id, upstream)
+    monkeypatch.setattr(mcp_gateway, "_SESSION_MANAGERS_INITIALIZED", False)
+    for name, stateless in (("session_manager_stateless", True), ("session_manager_stateful", False)):
+        monkeypatch.setattr(mcp_gateway, name, StreamableHTTPSessionManager(mcp_gateway.server, stateless=stateless))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=mcp_gateway.app), base_url="http://gateway"
+        ) as client:
+            return await client.post(
+                path,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "client", "version": "1"},
+                    },
+                },
+                headers={"Accept": "application/json, text/event-stream", **headers},
+            )
+    finally:
+        await mcp_gateway.shutdown_session_managers()
+
+
+@pytest.mark.parametrize(
+    ("server_fields", "challenge"),
+    [
+        ({"spec_path": "https://upstream.example.com/openapi.json"}, UPSTREAM_CHALLENGE),
+        ({"dcr_bridge": True}, "/.well-known/oauth-protected-resource/listed_header/mcp"),
+        ({"static_headers": {"authorization": "configured"}}, UPSTREAM_CHALLENGE),
+        ({"static_headers": {"X-Tenant": "acme"}}, UPSTREAM_CHALLENGE),
+        ({"static_headers": {"X-API-KEY": "configured"}}, UPSTREAM_CHALLENGE),
+        ({"accepted_audiences": ("api://upstream",)}, UPSTREAM_CHALLENGE),
+    ],
+    ids=["openapi", "dcr-bridge", "static-authorization", "static-other", "static-same-name", "claim-checked"],
+)
+@pytest.mark.asyncio
+async def test_listed_header_keeps_the_connect_check(
+    server_fields: Mapping[str, object],
+    challenge: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(UPSTREAM_MCP_URL).respond(401, headers={"www-authenticate": UPSTREAM_CHALLENGE})
+
+    response: Final = await _initialize_true_passthrough_server({"X-API-KEY": "value"}, monkeypatch, server_fields)
+
+    assert response.status_code == 401, response.text
+    assert challenge in response.headers["www-authenticate"]
+
+
+@pytest.mark.parametrize(
+    ("headers", "server_fields", "path"),
+    [
+        ({"X-API-KEY": "value"}, {}, "/listed_header/mcp"),
+        ({"x-api-key": "value"}, {}, "/mcp/listed_header"),
+    ],
+    ids=["own-url", "other-spelling"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_listed_header_on_the_servers_own_url_skips_the_connect_check(
+    headers: Mapping[str, str],
+    server_fields: Mapping[str, object],
+    path: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    probe: Final = respx_mock.post(UPSTREAM_MCP_URL).respond(401, headers={"www-authenticate": UPSTREAM_CHALLENGE})
+
+    response: Final = await _initialize_true_passthrough_server(headers, monkeypatch, server_fields, path)
+
+    assert response.status_code == 200, response.text
+    assert probe.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("headers", "server_fields", "path"),
+    [
+        ({}, {}, "/listed_header/mcp"),
+        ({"X-API-KEY": ""}, {}, "/listed_header/mcp"),
+        ({"X-API-KEY": "   "}, {}, "/listed_header/mcp"),
+        ({"X-Unlisted": "value"}, {}, "/listed_header/mcp"),
+        ({"X-API-KEY": "value"}, {"extra_headers": None}, "/listed_header/mcp"),
+        ({"X-API-KEY": "value", "x-mcp-servers": "listed_header"}, {}, "/mcp"),
+    ],
+    ids=["nothing", "empty", "blank", "unlisted", "no-listed-headers", "x-mcp-servers"],
+)
+@pytest.mark.asyncio
+async def test_the_connect_check_stays_without_a_listed_value_on_the_servers_own_url(
+    headers: Mapping[str, str],
+    server_fields: Mapping[str, object],
+    path: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(UPSTREAM_MCP_URL).respond(401, headers={"www-authenticate": UPSTREAM_CHALLENGE})
+
+    response: Final = await _initialize_true_passthrough_server(headers, monkeypatch, server_fields, path)
+
+    assert (response.status_code, response.headers.get("www-authenticate")) == (401, UPSTREAM_CHALLENGE), response.text
+
+
+@pytest.mark.parametrize(
+    "scope_fields",
+    [
+        {"path": "/litellm/mcp", "root_path": "/litellm"},
+        {"path": "/mcp", "_original_path": "/listed_header/mcp"},
+        {"path": "/api/litellm/mcp/listed_header", "root_path": "/api/litellm"},
+    ],
+    ids=["under-a-root-path", "rewritten-from-a-toolset-url", "raw-path-names-no-server"],
+)
+@pytest.mark.asyncio
+async def test_the_connect_check_reads_the_servers_own_url_from_the_routed_path(
+    scope_fields: Mapping[str, str], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.mcp_server import server as mcp_gateway
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(UPSTREAM_MCP_URL).respond(401, headers={"www-authenticate": UPSTREAM_CHALLENGE})
+    upstream: Final = MCPServer(
+        server_id="listed-header",
+        name="listed_header",
+        server_name="listed_header",
+        alias="listed_header",
+        url=UPSTREAM_MCP_URL,
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.true_passthrough,
+        allow_all_keys=True,
+        extra_headers=["X-API-KEY"],
+    )
+    monkeypatch.setitem(global_mcp_server_manager.registry, upstream.server_id, upstream)
+
+    with pytest.raises(HTTPException) as challenge:
+        await mcp_gateway._raise_preemptive_401_for_unauthenticated_servers(
+            scope={"type": "http", "method": "POST", "headers": [], "query_string": b"", **scope_fields},
+            mcp_servers=["listed_header"],
+            oauth2_headers=None,
+            mcp_server_auth_headers=None,
+            user_api_key_auth=UserAPIKeyAuth(),
+            client_ip=None,
+            raw_headers={"x-api-key": "value"},
+        )
+
+    assert challenge.value.headers == {"www-authenticate": UPSTREAM_CHALLENGE}

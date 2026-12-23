@@ -2270,6 +2270,19 @@ if MCP_AVAILABLE:
                             )
                         },
                     )
+                from litellm.proxy.auth.auth_utils import get_request_route  # noqa: PLC0415  # as in the handlers
+
+                # Safe to skip: the listing and the tool call relay this upstream's own 401 to this caller.
+                # Both paths: the listing relay reads the raw one, which alone misreads a root path as a server.
+                if (
+                    all(
+                        len(_get_mcp_servers_in_path(route) or []) == 1
+                        for route in (get_request_route(StarletteRequest(scope)), _scope_path(scope))
+                    )
+                    and _only_the_caller_credential_reaches_upstream(server)
+                    and _sends_listed_header(server, raw_headers, user_api_key_auth)
+                ):
+                    continue
                 upstream_status, upstream_www_authenticate = await _probe_upstream_auth(server.url or "", "")
                 if upstream_status == 401 and upstream_www_authenticate:
                     raise HTTPException(
@@ -2277,6 +2290,26 @@ if MCP_AVAILABLE:
                         detail="Unauthorized",
                         headers={"www-authenticate": upstream_www_authenticate},
                     )
+
+    def _only_the_caller_credential_reaches_upstream(server: MCPServer) -> bool:
+        """Whether a listing and a tool call carry only the caller's credential and hand back its 401."""
+        from litellm.proxy.mcp_server.upstream import checks_forwarded_token  # noqa: PLC0415  # upstream imports lazily
+
+        return not (server.spec_path or server.static_headers or checks_forwarded_token(server))
+
+    def _sends_listed_header(
+        server: MCPServer, raw_headers: Mapping[str, str] | None, user_api_key_auth: UserAPIKeyAuth | None
+    ) -> bool:
+        """Whether the caller sent a non-blank value for one of the server's ``extra_headers``."""
+        _, forwarded = operations._prepare_mcp_server_headers(
+            server=server,
+            mcp_server_auth_headers=None,
+            mcp_auth_header=None,
+            oauth2_headers=None,
+            raw_headers=dict(raw_headers) if raw_headers is not None else None,
+            user_api_key_auth=user_api_key_auth,
+        )
+        return any(value.strip() for value in (forwarded or {}).values())
 
     def _get_authorization_header_from_scope(scope: Scope) -> str | None:
         """First ``Authorization`` header value in the ASGI scope, or None."""
